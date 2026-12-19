@@ -1,5 +1,5 @@
 --[[
-    Blox Fruits Auto Farm + Auto Quest  v1.1
+    Blox Fruits Auto Farm + Auto Quest  v1.2
     Potassium-compatible · PlayerGui only · no UICorner/UIListLayout
     VirtualInputManager combat · CFrame teleport · ProximityPrompt quest interaction
 
@@ -115,7 +115,30 @@ local function distTo(part)
 end
 
 ---------------------------------------------------------------------
+-- check if a model is a quest/shop NPC (has interaction prompts)
+---------------------------------------------------------------------
+local function isInteractableNPC(model)
+    -- if it has a ProximityPrompt or ClickDetector anywhere inside, it's an NPC not a mob
+    for _, child in model:GetDescendants() do
+        if child:IsA("ProximityPrompt") or child:IsA("ClickDetector") then
+            return true
+        end
+    end
+    -- also check name patterns for NPCs
+    local n = model.Name:lower()
+    if string.find(n, "quest") or string.find(n, "npc")
+       or string.find(n, "giver") or string.find(n, "trainer")
+       or string.find(n, "shop") or string.find(n, "merchant")
+       or string.find(n, "dealer") or string.find(n, "master")
+       or string.find(n, "teacher") or string.find(n, "agent") then
+        return true
+    end
+    return false
+end
+
+---------------------------------------------------------------------
 -- mob scanner — finds nearest alive non-player humanoid
+-- SKIPS quest NPCs and interactable NPCs
 ---------------------------------------------------------------------
 local function findNearestMob(nameFilter)
     local _, hrp = refreshChar()
@@ -127,6 +150,10 @@ local function findNearestMob(nameFilter)
         if obj:IsA("Humanoid") and obj.Health > 0 then
             local model = obj.Parent
             if model and model:IsA("Model") and not isPlayer(model) then
+                -- SKIP NPCs with interaction prompts (quest givers, shops, etc)
+                if isInteractableNPC(model) then
+                    continue
+                end
                 -- if we have a name filter (from quest), only target those mobs
                 if nameFilter and not string.find(model.Name:lower(), nameFilter:lower()) then
                     continue
