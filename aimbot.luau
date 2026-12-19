@@ -1,5 +1,5 @@
 --[[
-    Blox Fruits Auto Farm + Auto Quest  v1.4
+    Blox Fruits Auto Farm + Auto Quest  v1.5
     Potassium-compatible · PlayerGui only · no UICorner/UIListLayout
     VirtualInputManager combat · CFrame teleport · ProximityPrompt quest interaction
 
@@ -332,32 +332,61 @@ local function interactWithNPC(npcData)
         end
     end
 
-    -- now scan PlayerGui for accept/start buttons multiple times
+    -- Blox Fruits quest flow:
+    -- 1) dialog opens with "Quest" button(s) and "Nevermind"
+    -- 2) click "Quest" to select quest
+    -- 3) may show quest details with "Accept" or similar
+    -- scan and click through the whole flow
     local accepted = false
-    for attempt = 1, 3 do
+    for attempt = 1, 5 do
+        local bestBtn = nil
+        local bestPriority = 999
+
         for _, gui in plrGui:GetDescendants() do
-            if gui:IsA("TextButton") or gui:IsA("ImageButton") then
+            if (gui:IsA("TextButton") or gui:IsA("ImageButton"))
+               and gui.Visible and gui.AbsoluteSize.X > 5 then
                 local txt = ""
-                if gui:IsA("TextButton") then txt = gui.Text:lower() end
-                -- look for accept/start/ok/begin/yes buttons
-                if string.find(txt, "accept") or string.find(txt, "start")
-                   or string.find(txt, "ok") or string.find(txt, "begin")
-                   or string.find(txt, "yes") or string.find(txt, "confirm") then
-                    if gui.Visible and gui.AbsoluteSize.X > 5 then
-                        local pos = gui.AbsolutePosition + gui.AbsoluteSize / 2
-                        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
-                        task.delay(0.05, function()
-                            VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
-                        end)
-                        accepted = true
-                        task.wait(0.3)
-                        break
-                    end
+                if gui:IsA("TextButton") then txt = gui.Text:lower():gsub("%s+", "") end
+
+                -- priority: quest > accept > start > ok > yes
+                -- skip: nevermind, cancel, close, no
+                local priority = nil
+                if txt == "quest" then priority = 1
+                elseif string.find(txt, "accept") then priority = 2
+                elseif string.find(txt, "start") then priority = 3
+                elseif string.find(txt, "ok") then priority = 4
+                elseif string.find(txt, "begin") then priority = 5
+                elseif string.find(txt, "yes") then priority = 6
+                elseif string.find(txt, "confirm") then priority = 7
+                end
+
+                -- skip bad buttons
+                if string.find(txt, "nevermind") or string.find(txt, "cancel")
+                   or string.find(txt, "close") or string.find(txt, "no")
+                   or string.find(txt, "purchase") or string.find(txt, "buy") then
+                    priority = nil
+                end
+
+                if priority and priority < bestPriority then
+                    bestPriority = priority
+                    bestBtn = gui
                 end
             end
         end
-        if accepted then break end
-        task.wait(0.4) -- wait a bit and try again
+
+        if bestBtn then
+            local pos = bestBtn.AbsolutePosition + bestBtn.AbsoluteSize / 2
+            print("[BF] clicking button: " .. (bestBtn:IsA("TextButton") and bestBtn.Text or "ImageButton"))
+            VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+            task.delay(0.05, function()
+                VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+            end)
+            accepted = true
+            task.wait(0.8) -- wait for next dialog step
+        else
+            if accepted then break end -- we clicked something and no more buttons, done
+            task.wait(0.5)
+        end
     end
 
     return accepted
