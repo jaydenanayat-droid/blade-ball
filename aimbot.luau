@@ -8,10 +8,15 @@ local UserInputService = game:GetService("UserInputService")
 
 local LocalPlayer = Players.LocalPlayer
 
--- prevent double execution
-if _G.__BladeBallAPLoaded then
-    warn("[AutoParry] already loaded, skipping duplicate~")
-    return
+-- cleanup previous instance completely
+if _G.__BladeBallAPConn then
+    pcall(function() _G.__BladeBallAPConn:Disconnect() end)
+end
+if _G.__BladeBallAPInputConn then
+    pcall(function() _G.__BladeBallAPInputConn:Disconnect() end)
+end
+if _G.__BladeBallAPSliderConn then
+    pcall(function() _G.__BladeBallAPSliderConn:Disconnect() end)
 end
 _G.__BladeBallAPLoaded = true
 
@@ -367,7 +372,7 @@ sb.InputEnded:Connect(function(input)
         sliding = false
     end
 end)
-UserInputService.InputChanged:Connect(function(input)
+_G.__BladeBallAPSliderConn = UserInputService.InputChanged:Connect(function(input)
     if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
         updSlider(input.Position.X)
     end
@@ -493,7 +498,7 @@ end)
 -- ============================================================
 -- INPUT
 -- ============================================================
-UserInputService.InputBegan:Connect(function(input, gp)
+_G.__BladeBallAPInputConn = UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
     if input.KeyCode == Config.ToggleKey then
         Config.Enabled = not Config.Enabled
@@ -505,9 +510,9 @@ UserInputService.InputBegan:Connect(function(input, gp)
 end)
 
 -- ============================================================
--- START
+-- START — store connections in _G so re-execute can clean them up
 -- ============================================================
-RunService.Heartbeat:Connect(onHeartbeat)
+_G.__BladeBallAPConn = RunService.Heartbeat:Connect(onHeartbeat)
 local r = getParryRemote()
 if r then
     print("[AutoParry] found parry remote:", r:GetFullName(), "🌸")
