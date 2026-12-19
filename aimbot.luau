@@ -1,5 +1,5 @@
 --[[
-    Blox Fruits Auto Farm + Auto Quest  v1.0
+    Blox Fruits Auto Farm + Auto Quest  v1.1
     Potassium-compatible · PlayerGui only · no UICorner/UIListLayout
     VirtualInputManager combat · CFrame teleport · ProximityPrompt quest interaction
 
@@ -146,16 +146,18 @@ local function findNearestMob(nameFilter)
 end
 
 ---------------------------------------------------------------------
--- teleport to target
+-- teleport / float above target — called EVERY frame while farming
 ---------------------------------------------------------------------
-local function teleportTo(model)
+local function floatAbove(model)
     local _, hrp = refreshChar()
     if not hrp then return end
     local root = getRoot(model)
     if not root then return end
-    -- teleport above and slightly in front
-    local offset = CFrame.new(0, Config.TeleportUp, -Config.TeleportFwd)
-    hrp.CFrame = root.CFrame * offset
+    -- lock position directly above mob every frame
+    hrp.CFrame = root.CFrame * CFrame.new(0, Config.TeleportUp, 0)
+    -- kill velocity so we don't drift
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
 end
 
 ---------------------------------------------------------------------
@@ -173,33 +175,55 @@ local function doAttack()
 end
 
 ---------------------------------------------------------------------
--- quest NPC finder — looks for NPCs with proximity prompts
--- or ClickDetectors that aren't regular mobs
+-- quest NPC finder — looks for NPCs with ProximityPrompts,
+-- ClickDetectors, or quest-related naming
 ---------------------------------------------------------------------
 local function findQuestNPCs()
     local npcs = {}
+    local seen = {} -- avoid duplicates
     local _, hrp = refreshChar()
     if not hrp then return npcs end
 
+    -- scan for ProximityPrompts
     for _, obj in workspace:GetDescendants() do
-        if obj:IsA("ProximityPrompt") then
+        if obj:IsA("ProximityPrompt") or obj:IsA("ClickDetector") then
             local model = obj.Parent
-            -- walk up to find the Model ancestor
             while model and not model:IsA("Model") do
                 model = model.Parent
             end
-            if model and model:IsA("Model") and not isPlayer(model) then
+            if model and model:IsA("Model") and not isPlayer(model) and not seen[model] then
                 local root = getRoot(model)
                 if root then
-                    -- quest NPCs typically don't have huge health pools
-                    -- and have proximity prompts for interaction
-                    local hum = model:FindFirstChildOfClass("Humanoid")
-                    local isQuestLike = true
-                    -- skip if it's clearly a combat mob (low-ish health mobs w/o dialog)
+                    seen[model] = true
                     table.insert(npcs, {
                         model = model,
-                        prompt = obj,
+                        prompt = obj:IsA("ProximityPrompt") and obj or nil,
+                        click = obj:IsA("ClickDetector") and obj or nil,
                         name = model.Name,
+                        dist = (root.Position - hrp.Position).Magnitude,
+                    })
+                end
+            end
+        end
+    end
+
+    -- also scan for models with quest-related names (fallback)
+    for _, obj in workspace:GetDescendants() do
+        if obj:IsA("Model") and not seen[obj] and not isPlayer(obj) then
+            local n = obj.Name:lower()
+            if string.find(n, "quest") or string.find(n, "npc")
+               or string.find(n, "giver") or string.find(n, "trainer") then
+                local root = getRoot(obj)
+                if root then
+                    seen[obj] = true
+                    -- find any interaction child
+                    local pp = obj:FindFirstChildOfClass("ProximityPrompt", true)
+                    local cd = obj:FindFirstChildOfClass("ClickDetector", true)
+                    table.insert(npcs, {
+                        model = obj,
+                        prompt = pp,
+                        click = cd,
+                        name = obj.Name,
                         dist = (root.Position - hrp.Position).Magnitude,
                     })
                 end
@@ -213,57 +237,79 @@ local function findQuestNPCs()
 end
 
 ---------------------------------------------------------------------
--- interact with quest NPC — fire proximity prompt + accept GUI
+-- interact with quest NPC — multi-method: ProximityPrompt,
+-- ClickDetector, E key, and direct click on NPC
 ---------------------------------------------------------------------
 local function interactWithNPC(npcData)
     local _, hrp = refreshChar()
     if not hrp then return false end
 
-    -- teleport to NPC
+    -- teleport right next to NPC (close enough for prompts)
     local root = getRoot(npcData.model)
     if not root then return false end
-    hrp.CFrame = root.CFrame * CFrame.new(0, 0, -5)
-    task.wait(0.3)
+    hrp.CFrame = root.CFrame * CFrame.new(0, 0, -3)
+    task.wait(0.5)
 
-    -- try fireproximityprompt (some executors have it)
-    local ok = pcall(function()
-        fireproximityprompt(npcData.prompt)
-    end)
-
-    if not ok then
-        -- fallback: simulate E key
-        VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
-        task.delay(0.1, function()
-            VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
-        end)
+    -- method 1: fireproximityprompt
+    if npcData.prompt then
+        pcall(function() fireproximityprompt(npcData.prompt) end)
+        task.wait(0.3)
     end
 
-    -- wait for quest dialog to appear in PlayerGui
-    task.wait(0.8)
+    -- method 2: fire ClickDetector
+    if npcData.click then
+        pcall(function() fireclickdetector(npcData.click) end)
+        task.wait(0.3)
+    end
 
-    -- scan PlayerGui for accept buttons
+    -- method 3: simulate E key (universal interact key)
+    VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+    task.wait(0.15)
+    VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+    task.wait(0.5)
+
+    -- method 4: click directly on the NPC model
+    local npcHead = npcData.model:FindFirstChild("Head")
+    if npcHead then
+        local cam = workspace.CurrentCamera
+        if cam then
+            local screenPos, onScreen = cam:WorldToScreenPoint(npcHead.Position)
+            if onScreen then
+                VIM:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, true, game, 1)
+                task.delay(0.05, function()
+                    VIM:SendMouseButtonEvent(screenPos.X, screenPos.Y, 0, false, game, 1)
+                end)
+                task.wait(0.5)
+            end
+        end
+    end
+
+    -- now scan PlayerGui for accept/start buttons multiple times
     local accepted = false
-    for _, gui in plrGui:GetDescendants() do
-        if gui:IsA("TextButton") or gui:IsA("ImageButton") then
-            local txt = ""
-            if gui:IsA("TextButton") then txt = gui.Text:lower() end
-            -- look for accept/start/ok buttons
-            if string.find(txt, "accept") or string.find(txt, "start")
-               or string.find(txt, "ok") or string.find(txt, "begin") then
-                -- check if it's visible and on screen
-                if gui.Visible and gui.AbsoluteSize.X > 5 then
-                    -- simulate click on this button
-                    local pos = gui.AbsolutePosition + gui.AbsoluteSize / 2
-                    VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
-                    task.delay(0.05, function()
-                        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
-                    end)
-                    accepted = true
-                    task.wait(0.3)
-                    break
+    for attempt = 1, 3 do
+        for _, gui in plrGui:GetDescendants() do
+            if gui:IsA("TextButton") or gui:IsA("ImageButton") then
+                local txt = ""
+                if gui:IsA("TextButton") then txt = gui.Text:lower() end
+                -- look for accept/start/ok/begin/yes buttons
+                if string.find(txt, "accept") or string.find(txt, "start")
+                   or string.find(txt, "ok") or string.find(txt, "begin")
+                   or string.find(txt, "yes") or string.find(txt, "confirm") then
+                    if gui.Visible and gui.AbsoluteSize.X > 5 then
+                        local pos = gui.AbsolutePosition + gui.AbsoluteSize / 2
+                        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+                        task.delay(0.05, function()
+                            VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+                        end)
+                        accepted = true
+                        task.wait(0.3)
+                        break
+                    end
                 end
             end
         end
+        if accepted then break end
+        task.wait(0.4) -- wait a bit and try again
     end
 
     return accepted
@@ -618,15 +664,12 @@ local mainConn = RunService.Heartbeat:Connect(function()
             end
         end
 
-        -- teleport to target and attack
+        -- float above target and attack EVERY FRAME
         if currentTarget then
             local root = getRoot(currentTarget)
             if root then
-                local d = distTo(root)
-                -- teleport if too far
-                if d > 15 then
-                    teleportTo(currentTarget)
-                end
+                -- lock position above mob continuously
+                floatAbove(currentTarget)
                 -- attack
                 doAttack()
                 stats.status = "Attacking " .. currentTarget.Name
