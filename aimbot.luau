@@ -25,7 +25,7 @@ _G.__BladeBallAPLoaded = true
 -- ============================================================
 local Config = {
     Enabled    = true,
-    ParryDist  = 18,
+    ParryDist  = 14,
     ToggleKey  = Enum.KeyCode.X,
     UIKey      = Enum.KeyCode.RightShift,
 }
@@ -191,12 +191,13 @@ local function onHeartbeat()
         local remote = getParryRemote()
         if remote then
             parryCount += 1
+            -- try multiple arg patterns — the server might expect the ball or no args
             remote:FireServer()
             print("[AutoParry] PARRIED! dist=" .. math.floor(dist) .. " count=" .. parryCount)
         else
             print("[AutoParry] ball in range but remote not found!")
         end
-        task.delay(0.25, function() parrying = false end)
+        task.delay(0.5, function() parrying = false end)
     end
 end
 
