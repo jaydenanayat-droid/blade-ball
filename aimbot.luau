@@ -1,5 +1,5 @@
 --[[
-    Blox Fruits Auto Farm + Auto Quest  v1.2
+    Blox Fruits Auto Farm + Auto Quest  v1.3
     Potassium-compatible · PlayerGui only · no UICorner/UIListLayout
     VirtualInputManager combat · CFrame teleport · ProximityPrompt quest interaction
 
@@ -115,30 +115,51 @@ local function distTo(part)
 end
 
 ---------------------------------------------------------------------
--- check if a model is a quest/shop NPC (has interaction prompts)
+-- check if a model is a friendly NPC (not a combat mob)
+-- combat mobs in Blox Fruits: no dialog children, they attack you
+-- friendly NPCs: have dialog, billboards, shop UIs, or don't attack
 ---------------------------------------------------------------------
-local function isInteractableNPC(model)
-    -- if it has a ProximityPrompt or ClickDetector anywhere inside, it's an NPC not a mob
+local function isFriendlyNPC(model)
+    -- check all descendants for interaction indicators
     for _, child in model:GetDescendants() do
-        if child:IsA("ProximityPrompt") or child:IsA("ClickDetector") then
+        if child:IsA("ProximityPrompt") or child:IsA("ClickDetector")
+           or child:IsA("Dialog") or child:IsA("DialogChoice")
+           or child:IsA("BillboardGui") then
             return true
         end
     end
-    -- also check name patterns for NPCs
+    -- check name patterns — friendly NPCs, shops, quest givers
     local n = model.Name:lower()
-    if string.find(n, "quest") or string.find(n, "npc")
-       or string.find(n, "giver") or string.find(n, "trainer")
-       or string.find(n, "shop") or string.find(n, "merchant")
-       or string.find(n, "dealer") or string.find(n, "master")
-       or string.find(n, "teacher") or string.find(n, "agent") then
-        return true
+    local friendlyKeywords = {
+        "quest", "npc", "giver", "trainer", "shop", "merchant",
+        "dealer", "master", "teacher", "agent", "blox fruit",
+        "sword", "fighting style", "ability", "enhance", "upgrade",
+        "boat", "captain", "marine", "citizen", "villager",
+        "scientist", "doctor", "nurse", "guard", "officer",
+        "luxury", "advanced", "mysterious", "dark step",
+        "electric", "fishman", "sky", "colosseum", "cafe",
+        "bartender", "manager", "boss", "king", "elder",
+    }
+    for _, keyword in friendlyKeywords do
+        if string.find(n, keyword) then
+            return true
+        end
+    end
+    -- if the humanoid can't take damage / doesn't walk, probably NPC
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if hum then
+        -- NPCs often have very high or max health that doesn't decrease
+        -- and WalkSpeed of 0 (they stand still)
+        if hum.WalkSpeed == 0 and hum.MaxHealth >= 1000000 then
+            return true
+        end
     end
     return false
 end
 
 ---------------------------------------------------------------------
--- mob scanner — finds nearest alive non-player humanoid
--- SKIPS quest NPCs and interactable NPCs
+-- mob scanner — finds nearest alive COMBAT mob
+-- skips players, friendly NPCs, and non-combat entities
 ---------------------------------------------------------------------
 local function findNearestMob(nameFilter)
     local _, hrp = refreshChar()
@@ -150,8 +171,8 @@ local function findNearestMob(nameFilter)
         if obj:IsA("Humanoid") and obj.Health > 0 then
             local model = obj.Parent
             if model and model:IsA("Model") and not isPlayer(model) then
-                -- SKIP NPCs with interaction prompts (quest givers, shops, etc)
-                if isInteractableNPC(model) then
+                -- SKIP friendly NPCs (quest givers, shops, dealers, etc)
+                if isFriendlyNPC(model) then
                     continue
                 end
                 -- if we have a name filter (from quest), only target those mobs
