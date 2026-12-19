@@ -1,5 +1,5 @@
 --[[
-    Blox Fruits Auto Farm + Auto Quest  v1.6
+    Blox Fruits Auto Farm + Auto Quest  v1.7
     Potassium-compatible · PlayerGui only · no UICorner/UIListLayout
     VirtualInputManager combat · CFrame teleport · ProximityPrompt quest interaction
 
@@ -332,43 +332,80 @@ local function interactWithNPC(npcData)
         end
     end
 
-    -- spam every quest/accept button we find using MULTIPLE methods
-    -- fire them all: Activated event, MouseButton1Click, and VIM click
+    -- spam click ALL buttons that aren't bad ones
+    -- strategy: click everything that isn't nevermind/cancel/close/buy
+    -- this handles TextButtons AND ImageButtons regardless of text
     local accepted = false
-    for attempt = 1, 8 do
+    for attempt = 1, 10 do
         local clickedAny = false
 
         for _, gui in plrGui:GetDescendants() do
             if (gui:IsA("TextButton") or gui:IsA("ImageButton"))
-               and gui.Visible and gui.AbsoluteSize.X > 5 then
-                local txt = ""
-                if gui:IsA("TextButton") then txt = gui.Text:lower():gsub("%s+", "") end
+               and gui.Visible and gui.AbsoluteSize.X > 10
+               and gui.AbsoluteSize.Y > 10 then
 
-                -- skip bad buttons
-                if string.find(txt, "nevermind") or string.find(txt, "cancel")
-                   or string.find(txt, "close") or string.find(txt, "purchase")
-                   or string.find(txt, "buy") or string.find(txt, "return") then
-                    continue
+                local txt = ""
+                if gui:IsA("TextButton") then txt = gui.Text:lower() end
+
+                -- SKIP these bad buttons
+                local isBad = string.find(txt, "nevermind")
+                    or string.find(txt, "cancel")
+                    or string.find(txt, "close")
+                    or string.find(txt, "purchase")
+                    or string.find(txt, "buy")
+                    or string.find(txt, "menu")
+                    or string.find(txt, "setting")
+                    or string.find(txt, "equip")
+                    or string.find(txt, "use")
+                    or string.find(txt, "spin")
+                    or string.find(txt, "store")
+                    or string.find(txt, "teleport")
+
+                if isBad then continue end
+
+                -- check if this button is part of the quest dialog
+                -- by checking if any ancestor/sibling has quest-related text
+                local isInQuestDialog = false
+                local parent = gui.Parent
+                while parent and parent ~= plrGui do
+                    if parent:IsA("Frame") or parent:IsA("ScreenGui") then
+                        for _, sib in parent:GetChildren() do
+                            if sib:IsA("TextLabel") then
+                                local sibTxt = sib.Text:lower()
+                                if string.find(sibTxt, "quest")
+                                   or string.find(sibTxt, "select")
+                                   or string.find(sibTxt, "defeat")
+                                   or string.find(sibTxt, "reward")
+                                   or string.find(sibTxt, "description")
+                                   or string.find(sibTxt, "level required") then
+                                    isInQuestDialog = true
+                                    break
+                                end
+                            end
+                        end
+                        if isInQuestDialog then break end
+                    end
+                    parent = parent.Parent
                 end
 
-                -- click good buttons: quest, accept, start, ok, begin, yes
-                local isGood = (txt == "quest")
-                    or string.find(txt, "accept")
-                    or string.find(txt, "start")
-                    or string.find(txt, "ok")
-                    or string.find(txt, "begin")
-                    or string.find(txt, "yes")
-                    or string.find(txt, "confirm")
+                -- also count known good text as quest dialog
+                if txt == "quest" or string.find(txt, "accept")
+                   or string.find(txt, "start") or string.find(txt, "begin")
+                   or string.find(txt, "yes") or string.find(txt, "ok")
+                   or string.find(txt, "confirm") then
+                    isInQuestDialog = true
+                end
 
-                if isGood then
-                    print("[BF] firing button: " .. (gui:IsA("TextButton") and gui.Text or "ImageButton"))
+                if isInQuestDialog then
+                    local btnName = gui:IsA("TextButton") and gui.Text or "ImageButton"
+                    print("[BF] firing button: " .. btnName .. " (attempt " .. attempt .. ")")
 
-                    -- method 1: fire all button events directly
+                    -- fire every possible event
                     pcall(function() gui.MouseButton1Click:Fire() end)
                     pcall(function() gui.Activated:Fire() end)
                     pcall(function() gui.MouseButton1Down:Fire() end)
 
-                    -- method 2: VIM click at button position
+                    -- also VIM click
                     local pos = gui.AbsolutePosition + gui.AbsoluteSize / 2
                     VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
                     task.delay(0.05, function()
@@ -382,9 +419,9 @@ local function interactWithNPC(npcData)
         end
 
         if not clickedAny and accepted then
-            break -- dialog closed, we're done
+            break -- dialog closed after clicking, we're done
         end
-        task.wait(0.6)
+        task.wait(0.5)
     end
 
     return accepted
