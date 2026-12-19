@@ -44,43 +44,37 @@ local function getHRP()
     return hrp
 end
 
--- Ball finder — confirmed: Workspace.Balls.<number> (Size 3,3,3, unanchored)
--- The ball is a numbered BasePart inside the "Balls" folder
+-- Ball finder — confirmed: Workspace.Balls.<number> (Size 3,3,3)
+-- The number changes each round. It's a direct child of "Balls".
+-- Previous bug: fallback grabbed character "Torso" parts — removed fallback.
 local cachedBall = nil
 local function findBall()
-    -- check cache first
+    -- check cache
     if cachedBall and cachedBall.Parent and cachedBall:IsDescendantOf(workspace) then
         return cachedBall
     end
     cachedBall = nil
 
-    -- primary: Workspace.Balls folder (confirmed in-game)
     local ballsFolder = workspace:FindFirstChild("Balls")
-    if ballsFolder then
-        for _, c in ballsFolder:GetChildren() do
-            if c:IsA("BasePart") and c.Anchored == false then
-                cachedBall = c
-                return c
-            end
-            -- if it's a model, grab the primary part or first BasePart
-            if c:IsA("Model") then
-                local pp = c.PrimaryPart
-                if pp then cachedBall = pp return pp end
-                local bp = c:FindFirstChildWhichIsA("BasePart")
-                if bp then cachedBall = bp return bp end
-            end
-        end
-    end
+    if not ballsFolder then return nil end
 
-    -- fallback: scan workspace for any small unanchored sphere-ish part
-    for _, c in workspace:GetDescendants() do
-        if c:IsA("BasePart") and c.Anchored == false then
-            local s = c.Size
-            -- ball is 3x3x3, look for roughly spherical small parts not in a character
-            if s.X == s.Y and s.Y == s.Z and s.X >= 2 and s.X <= 5 then
-                if not c.Parent:FindFirstChildOfClass("Humanoid") then
-                    cachedBall = c
-                    return c
+    -- scan children of Balls — the ball is a direct child with a numeric name
+    for _, c in ballsFolder:GetChildren() do
+        -- direct BasePart child (the ball itself)
+        if c:IsA("BasePart") then
+            cachedBall = c
+            return c
+        end
+        -- could be a Model — grab its PrimaryPart or first BasePart descendant
+        if c:IsA("Model") or c:IsA("Folder") then
+            if c:IsA("Model") and c.PrimaryPart then
+                cachedBall = c.PrimaryPart
+                return c.PrimaryPart
+            end
+            for _, sub in c:GetDescendants() do
+                if sub:IsA("BasePart") then
+                    cachedBall = sub
+                    return sub
                 end
             end
         end
