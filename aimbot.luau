@@ -263,11 +263,11 @@ local function init()
     -- let you know it loaded~ :3
     local remote = getParryRemote()
     if remote then
-        print("[AutoParry] found parry remote:", remote:GetFullName())
+        print("[AutoParry] found parry remote:", remote:GetFullName(), "🌸")
     else
         warn("[AutoParry] nuu~ parry remote not found yet, will keep looking each frame >w<")
     end
-    print("[AutoParry] loaded~ press", Config.AutoParryKey.Name, "to toggle")
+    print("[AutoParry] loaded~ press", Config.AutoParryKey.Name, "to toggle uwu")
 end
 
 init()
