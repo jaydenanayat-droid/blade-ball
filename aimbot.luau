@@ -1,5 +1,5 @@
 --[[
-    Blox Fruits Auto Farm + Auto Quest  v1.3
+    Blox Fruits Auto Farm + Auto Quest  v1.4
     Potassium-compatible · PlayerGui only · no UICorner/UIListLayout
     VirtualInputManager combat · CFrame teleport · ProximityPrompt quest interaction
 
@@ -610,23 +610,24 @@ local function updateUI()
 end
 
 ---------------------------------------------------------------------
--- main loop
+-- quest loop — runs in its own thread so it can yield properly
 ---------------------------------------------------------------------
-local questMobFilter = nil  -- set when we read quest objective
+local questMobFilter = nil
+local questBusy = false  -- prevents overlapping quest attempts
 
-local mainConn = RunService.Heartbeat:Connect(function()
-    local char, hrp, hum = refreshChar()
-    if not char or not hrp or not hum then
-        stats.status = "Dead / Loading"
-        updateUI()
-        return
-    end
+task.spawn(function()
+    while _G.__BFLoaded do
+        task.wait(1)
 
-    ---------------------------------------------------------------
-    -- AUTO QUEST: find and accept quests
-    ---------------------------------------------------------------
-    if Config.AutoQuest then
-        local now = tick()
+        if not Config.AutoQuest then
+            questActive = false
+            questMobFilter = nil
+            stats.questNPC = "Off"
+            continue
+        end
+
+        local char, hrp, hum = refreshChar()
+        if not char or not hrp or not hum then continue end
 
         -- check if current quest is complete
         if questActive then
@@ -635,53 +636,69 @@ local mainConn = RunService.Heartbeat:Connect(function()
                 questMobFilter = nil
                 stats.questsDone = stats.questsDone + 1
                 stats.questNPC = "Done! Finding next..."
-                lastQuestScan = 0 -- scan immediately for next quest
+                print("[BF] quest complete! total: " .. stats.questsDone)
+                task.wait(1)
             else
-                -- try to read quest target from GUI
                 local target = getQuestTargetName()
                 if target and target ~= questMobFilter then
                     questMobFilter = target
                     stats.questNPC = "Kill: " .. target
+                    print("[BF] quest target: " .. target)
                 end
             end
+            continue
         end
 
-        -- find and accept new quest
-        if not questActive and (now - lastQuestScan) > Config.QuestScanInterval then
-            lastQuestScan = now
+        -- not busy and no active quest — find and accept one
+        if not questBusy then
+            questBusy = true
             stats.status = "Finding Quest NPC..."
-            updateUI()
 
             local npcs = findQuestNPCs()
             if #npcs > 0 then
-                -- pick nearest quest NPC
                 local npc = npcs[1]
                 stats.questNPC = npc.name
                 stats.status = "Going to " .. npc.name
+                print("[BF] going to quest NPC: " .. npc.name)
                 updateUI()
+
+                -- pause farming while we interact with NPC
+                local wasFarming = Config.AutoFarm
+                -- don't disable farm, just let it run — we teleport to NPC
 
                 local accepted = interactWithNPC(npc)
                 if accepted then
                     questActive = true
                     stats.questNPC = "Accepted! Reading objective..."
-                    -- try to read what mobs to kill
-                    task.wait(0.5)
+                    print("[BF] quest accepted!")
+                    task.wait(1)
                     local target = getQuestTargetName()
                     if target then
                         questMobFilter = target
                         stats.questNPC = "Kill: " .. target
+                        print("[BF] quest target: " .. target)
                     end
                 else
                     stats.questNPC = npc.name .. " (no dialog)"
+                    print("[BF] could not accept quest from " .. npc.name)
                 end
             else
                 stats.questNPC = "No NPC found nearby"
             end
+            questBusy = false
         end
-    else
-        questActive = false
-        questMobFilter = nil
-        stats.questNPC = "Off"
+    end
+end)
+
+---------------------------------------------------------------------
+-- main loop — farm only (quest runs in separate thread above)
+---------------------------------------------------------------------
+local mainConn = RunService.Heartbeat:Connect(function()
+    local char, hrp, hum = refreshChar()
+    if not char or not hrp or not hum then
+        stats.status = "Dead / Loading"
+        updateUI()
+        return
     end
 
     ---------------------------------------------------------------
