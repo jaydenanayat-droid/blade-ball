@@ -1,1099 +1,662 @@
--- Blade Ball Auto Parry
--- loadstring(game:HttpGet("https://raw.githubusercontent.com/jaydenanayat-droid/blade-ball/main/aimbot.luau"))()
+--[[
+    Blox Fruits Auto Farm + Auto Quest  v1.0
+    Potassium-compatible · PlayerGui only · no UICorner/UIListLayout
+    VirtualInputManager combat · CFrame teleport · ProximityPrompt quest interaction
 
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    loadstring(game:HttpGet("https://raw.githubusercontent.com/jaydenanayat-droid/blade-ball/main/bloxfruits.luau"))()
+]]
+
+---------------------------------------------------------------------
+-- cleanup previous instance
+---------------------------------------------------------------------
+if _G.__BFLoaded then
+    if _G.__BFConn then
+        for _, c in _G.__BFConn do pcall(function() c:Disconnect() end) end
+    end
+    if _G.__BFGui then pcall(function() _G.__BFGui:Destroy() end) end
+end
+_G.__BFLoaded = true
+_G.__BFConn = {}
+
+---------------------------------------------------------------------
+-- services
+---------------------------------------------------------------------
+local Players        = game:GetService("Players")
+local RunService     = game:GetService("RunService")
+local VIM            = game:GetService("VirtualInputManager")
 local UserInputService = game:GetService("UserInputService")
+local TweenService   = game:GetService("TweenService")
 
-local LocalPlayer = Players.LocalPlayer
+local LP   = Players.LocalPlayer
+local plrGui = LP:WaitForChild("PlayerGui")
 
--- cleanup previous instance completely
-if _G.__BladeBallAPConn then
-    pcall(function() _G.__BladeBallAPConn:Disconnect() end)
-end
-if _G.__BladeBallAPInputConn then
-    pcall(function() _G.__BladeBallAPInputConn:Disconnect() end)
-end
-if _G.__BladeBallAPSliderConn then
-    pcall(function() _G.__BladeBallAPSliderConn:Disconnect() end)
-end
-_G.__BladeBallAPLoaded = true
-
--- ============================================================
--- CONFIG
--- ============================================================
+---------------------------------------------------------------------
+-- config
+---------------------------------------------------------------------
 local Config = {
-    Enabled    = true,
-    ParryDist  = 14,
-    ToggleKey  = Enum.KeyCode.X,
-    UIKey      = Enum.KeyCode.RightShift,
+    AutoFarm     = false,
+    AutoQuest    = false,
+    FarmRadius   = 500,       -- how far to look for mobs (studs)
+    AttackDelay  = 0.35,      -- seconds between attacks
+    TeleportUp   = 7,         -- studs above mob when teleporting
+    TeleportFwd  = 4,         -- studs in front of mob
+    QuestScanInterval = 2,    -- seconds between quest NPC scans
 }
 
--- ============================================================
--- STATE
--- ============================================================
-local parrying = false
-local lastBallPos = nil
-local lastBallTime = 0
-local lastParryTime = nil
+---------------------------------------------------------------------
+-- state
+---------------------------------------------------------------------
+local currentTarget    = nil
+local currentQuestNPC  = nil
+local lastAttackTime   = 0
+local lastQuestScan    = 0
+local questActive      = false
+local stats = {
+    mobsKilled = 0,
+    questsDone = 0,
+    status     = "Idle",
+    target     = "None",
+    questNPC   = "None",
+}
 
--- ============================================================
--- UTILS
--- ============================================================
-local function getHRP()
-    local char = LocalPlayer.Character
-    if not char then return nil end
+---------------------------------------------------------------------
+-- helpers
+---------------------------------------------------------------------
+local function refreshChar()
+    local char = LP.Character
+    if not char then return nil, nil, nil end
     local hrp = char:FindFirstChild("HumanoidRootPart")
     local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hrp or not hum or hum.Health <= 0 then return nil end
-    return hrp
+    if not hrp or not hum then return nil, nil, nil end
+    if hum.Health <= 0 then return nil, nil, nil end
+    return char, hrp, hum
 end
 
--- Ball finder — confirmed: Workspace.Balls.<number> (Size 3,3,3)
--- The number changes each round. It's a direct child of "Balls".
--- Previous bug: fallback grabbed character "Torso" parts — removed fallback.
-local cachedBall = nil
-local function findBall()
-    -- check cache
-    if cachedBall and cachedBall.Parent and cachedBall:IsDescendantOf(workspace) then
-        return cachedBall
+local function getPlayerLevel()
+    -- try common Blox Fruits level sources
+    -- 1) leaderstats
+    local ls = LP:FindFirstChild("leaderstats")
+    if ls then
+        local lv = ls:FindFirstChild("Level") or ls:FindFirstChild("Lv")
+        if lv then return tonumber(lv.Value) or 0 end
     end
-    cachedBall = nil
-
-    local ballsFolder = workspace:FindFirstChild("Balls")
-    if not ballsFolder then return nil end
-
-    -- scan children of Balls — the ball is a direct child with a numeric name
-    for _, c in ballsFolder:GetChildren() do
-        -- direct BasePart child (the ball itself)
-        if c:IsA("BasePart") then
-            cachedBall = c
-            return c
+    -- 2) Data folder
+    local data = LP:FindFirstChild("Data")
+    if data then
+        local lv = data:FindFirstChild("Level")
+        if lv then return tonumber(lv.Value) or 0 end
+    end
+    -- 3) scan for any IntValue/NumberValue named Level under player
+    for _, v in LP:GetDescendants() do
+        if (v:IsA("IntValue") or v:IsA("NumberValue")) and v.Name == "Level" then
+            return tonumber(v.Value) or 0
         end
-        -- could be a Model — grab its PrimaryPart or first BasePart descendant
-        if c:IsA("Model") or c:IsA("Folder") then
-            if c:IsA("Model") and c.PrimaryPart then
-                cachedBall = c.PrimaryPart
-                return c.PrimaryPart
+    end
+    return 0
+end
+
+local function isPlayer(model)
+    for _, p in Players:GetPlayers() do
+        if p.Character == model then return true end
+    end
+    return false
+end
+
+local function getRoot(model)
+    return model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChild("Torso")
+        or model:FindFirstChild("Head")
+end
+
+local function distTo(part)
+    local _, hrp = refreshChar()
+    if not hrp or not part then return math.huge end
+    return (part.Position - hrp.Position).Magnitude
+end
+
+---------------------------------------------------------------------
+-- mob scanner — finds nearest alive non-player humanoid
+---------------------------------------------------------------------
+local function findNearestMob(nameFilter)
+    local _, hrp = refreshChar()
+    if not hrp then return nil end
+
+    local best, bestDist = nil, math.huge
+
+    for _, obj in workspace:GetDescendants() do
+        if obj:IsA("Humanoid") and obj.Health > 0 then
+            local model = obj.Parent
+            if model and model:IsA("Model") and not isPlayer(model) then
+                -- if we have a name filter (from quest), only target those mobs
+                if nameFilter and not string.find(model.Name:lower(), nameFilter:lower()) then
+                    continue
+                end
+                local root = getRoot(model)
+                if root then
+                    local d = (root.Position - hrp.Position).Magnitude
+                    if d < Config.FarmRadius and d < bestDist then
+                        best = model
+                        bestDist = d
+                    end
+                end
             end
-            for _, sub in c:GetDescendants() do
-                if sub:IsA("BasePart") then
-                    cachedBall = sub
-                    return sub
+        end
+    end
+    return best, bestDist
+end
+
+---------------------------------------------------------------------
+-- teleport to target
+---------------------------------------------------------------------
+local function teleportTo(model)
+    local _, hrp = refreshChar()
+    if not hrp then return end
+    local root = getRoot(model)
+    if not root then return end
+    -- teleport above and slightly in front
+    local offset = CFrame.new(0, Config.TeleportUp, -Config.TeleportFwd)
+    hrp.CFrame = root.CFrame * offset
+end
+
+---------------------------------------------------------------------
+-- attack via VirtualInputManager (mouse click = swing weapon)
+---------------------------------------------------------------------
+local function doAttack()
+    local now = tick()
+    if now - lastAttackTime < Config.AttackDelay then return end
+    lastAttackTime = now
+    -- left mouse click
+    VIM:SendMouseButtonEvent(0, 0, 0, true, game, 1)
+    task.delay(0.05, function()
+        VIM:SendMouseButtonEvent(0, 0, 0, false, game, 1)
+    end)
+end
+
+---------------------------------------------------------------------
+-- quest NPC finder — looks for NPCs with proximity prompts
+-- or ClickDetectors that aren't regular mobs
+---------------------------------------------------------------------
+local function findQuestNPCs()
+    local npcs = {}
+    local _, hrp = refreshChar()
+    if not hrp then return npcs end
+
+    for _, obj in workspace:GetDescendants() do
+        if obj:IsA("ProximityPrompt") then
+            local model = obj.Parent
+            -- walk up to find the Model ancestor
+            while model and not model:IsA("Model") do
+                model = model.Parent
+            end
+            if model and model:IsA("Model") and not isPlayer(model) then
+                local root = getRoot(model)
+                if root then
+                    -- quest NPCs typically don't have huge health pools
+                    -- and have proximity prompts for interaction
+                    local hum = model:FindFirstChildOfClass("Humanoid")
+                    local isQuestLike = true
+                    -- skip if it's clearly a combat mob (low-ish health mobs w/o dialog)
+                    table.insert(npcs, {
+                        model = model,
+                        prompt = obj,
+                        name = model.Name,
+                        dist = (root.Position - hrp.Position).Magnitude,
+                    })
                 end
             end
         end
     end
 
-    return nil
+    -- sort by distance
+    table.sort(npcs, function(a, b) return a.dist < b.dist end)
+    return npcs
 end
 
--- Remote — confirmed path from in-game: ReplicatedStorage.Remotes.ParryAttempt
-local cachedRemote = nil
-local function getParryRemote()
-    if cachedRemote and cachedRemote.Parent then return cachedRemote end
-    -- hardcoded confirmed path first
-    local ok, r = pcall(function()
-        return ReplicatedStorage:WaitForChild("Remotes", 5):WaitForChild("ParryAttempt", 5)
+---------------------------------------------------------------------
+-- interact with quest NPC — fire proximity prompt + accept GUI
+---------------------------------------------------------------------
+local function interactWithNPC(npcData)
+    local _, hrp = refreshChar()
+    if not hrp then return false end
+
+    -- teleport to NPC
+    local root = getRoot(npcData.model)
+    if not root then return false end
+    hrp.CFrame = root.CFrame * CFrame.new(0, 0, -5)
+    task.wait(0.3)
+
+    -- try fireproximityprompt (some executors have it)
+    local ok = pcall(function()
+        fireproximityprompt(npcData.prompt)
     end)
-    if ok and r and r:IsA("RemoteEvent") then
-        cachedRemote = r
-        return r
-    end
-    -- fallback scan just in case
-    for _, d in ReplicatedStorage:GetDescendants() do
-        if d:IsA("RemoteEvent") then
-            local l = string.lower(d.Name)
-            if string.find(l, "parry") or string.find(l, "deflect") then
-                cachedRemote = d return d
-            end
-        end
-    end
-    return nil
-end
 
--- ============================================================
--- IMPROVED APPROACH CHECK
--- uses both velocity AND position delta to catch CFrame-moved balls
--- ============================================================
-local function isBallComingAtMe(ball, hrp)
-    local ballPos = ball.Position
-    local myPos = hrp.Position
-    local toMe = myPos - ballPos
-    local dist = toMe.Magnitude
-
-    if dist > Config.ParryDist * 3 then
-        return false
-    end
-
-    local direction = toMe.Unit
-
-    -- method 1: check AssemblyLinearVelocity
-    local vel = ball.AssemblyLinearVelocity
-    if vel.Magnitude > 5 then
-        local dot = direction:Dot(vel.Unit)
-        if dot > 0.5 then
-            return true
-        end
-    end
-
-    -- method 2: position delta (catches CFrame-lerped balls)
-    local now = tick()
-    if lastBallPos and (now - lastBallTime) > 0 and (now - lastBallTime) < 0.5 then
-        local moveDelta = ballPos - lastBallPos
-        local dt = now - lastBallTime
-        if moveDelta.Magnitude / dt > 5 then
-            local moveDir = moveDelta.Unit
-            local dot = direction:Dot(-moveDir)
-            -- negative because moveDelta points where ball came FROM relative to where it IS
-            -- actually we want: is ball moving toward me
-            local dot2 = direction:Dot(moveDelta.Unit)
-            if dot2 > 0.5 then
-                return true
-            end
-        end
-    end
-
-    lastBallPos = ballPos
-    lastBallTime = now
-    return false
-end
-
--- ============================================================
--- CORE LOOP
--- ============================================================
-local ballFoundPrinted = false
-local ballLostPrinted = false
-local parryCount = 0
-
-local function onHeartbeat()
-    if not Config.Enabled then return end
-    local hrp = getHRP()
-    if not hrp then return end
-    local ball = findBall()
-    if not ball then
-        lastBallPos = nil
-        parrying = false
-        lastParryTime = nil
-        if not ballLostPrinted then
-            print("[AutoParry] ball not found — waiting for next round...")
-            ballLostPrinted = true
-            ballFoundPrinted = false
-        end
-        return
-    end
-    if not ballFoundPrinted then
-        print("[AutoParry] found ball:", ball:GetFullName())
-        ballFoundPrinted = true
-        ballLostPrinted = false
-    end
-    local dist = (ball.Position - hrp.Position).Magnitude
-    if dist <= Config.ParryDist and isBallComingAtMe(ball, hrp) and not parrying then
-        parrying = true
-        parryCount += 1
-
-        -- simulate F keypress (the game's actual block key)
-        local ok = pcall(function()
-            local VIM = game:GetService("VirtualInputManager")
-            VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-            task.delay(0.05, function()
-                pcall(function()
-                    VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game)
-                end)
-            end)
+    if not ok then
+        -- fallback: simulate E key
+        VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+        task.delay(0.1, function()
+            VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game)
         end)
-
-        -- backup: fire remote too
-        pcall(function()
-            local remote = getParryRemote()
-            if remote then remote:FireServer() end
-        end)
-
-        print("[AutoParry] PARRIED! dist=" .. math.floor(dist) .. " count=" .. parryCount .. (if ok then "" else " (VIM failed!)"))
-
-        -- short cooldown, then force-unlock parry state
-        task.delay(0.3, function() parrying = false end)
     end
 
-    -- safety: if parrying is stuck for over 1 second, force reset
-    if parrying and lastParryTime and (tick() - lastParryTime) > 1 then
-        parrying = false
-    end
-    if parrying and not lastParryTime then
-        lastParryTime = tick()
-    end
-    if not parrying then
-        lastParryTime = nil
-    end
-end
+    -- wait for quest dialog to appear in PlayerGui
+    task.wait(0.8)
 
--- ============================================================
--- CLEANUP OLD GUI
--- ============================================================
-pcall(function()
-    for _, g in game:GetService("CoreGui"):GetChildren() do
-        if g.Name == "BladeBallAP" then g:Destroy() end
-    end
-end)
-pcall(function()
-    if gethui then
-        for _, g in gethui():GetChildren() do
-            if g.Name == "BladeBallAP" then g:Destroy() end
-        end
-    end
-end)
-pcall(function()
-    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if pg then
-        for _, g in pg:GetChildren() do
-            if g.Name == "BladeBallAP" then g:Destroy() end
-        end
-    end
-end)
-
--- ============================================================
--- GUI — absolute simplest possible, PlayerGui only
--- ============================================================
-local playerGui = LocalPlayer:WaitForChild("PlayerGui", 5)
-if not playerGui then
-    warn("[AutoParry] no PlayerGui found")
-    RunService.Heartbeat:Connect(onHeartbeat)
-    return
-end
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "BladeBallAP"
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 100
-gui.IgnoreGuiInset = false
-gui.Parent = playerGui
-
--- Main window
-local main = Instance.new("Frame")
-main.Name = "W"
-main.Size = UDim2.fromOffset(240, 260)
-main.Position = UDim2.new(0.5, -120, 0.3, 0)
-main.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
-main.BorderColor3 = Color3.fromRGB(80, 50, 180)
-main.BorderSizePixel = 2
-main.Active = true
-main.Draggable = true
-main.Visible = true
-main.Parent = gui
-
--- Title
-local t = Instance.new("TextLabel")
-t.Size = UDim2.new(1, -36, 0, 30)
-t.Position = UDim2.fromOffset(8, 2)
-t.BackgroundTransparency = 1
-t.Text = "Blade Ball Auto Parry"
-t.TextColor3 = Color3.fromRGB(200, 160, 255)
-t.TextSize = 14
-t.Font = Enum.Font.GothamBold
-t.TextXAlignment = Enum.TextXAlignment.Left
-t.Visible = true
-t.Parent = main
-
--- Close
-local cb = Instance.new("TextButton")
-cb.Size = UDim2.fromOffset(24, 20)
-cb.Position = UDim2.new(1, -28, 0, 5)
-cb.BackgroundColor3 = Color3.fromRGB(180, 40, 40)
-cb.BorderSizePixel = 0
-cb.Text = "X"
-cb.TextColor3 = Color3.fromRGB(255, 255, 255)
-cb.TextSize = 11
-cb.Font = Enum.Font.GothamBold
-cb.Visible = true
-cb.Parent = main
-cb.MouseButton1Click:Connect(function() gui:Destroy() end)
-
--- Line
-local ln = Instance.new("Frame")
-ln.Size = UDim2.new(1, -12, 0, 1)
-ln.Position = UDim2.new(0, 6, 0, 32)
-ln.BackgroundColor3 = Color3.fromRGB(80, 50, 180)
-ln.BorderSizePixel = 0
-ln.Visible = true
-ln.Parent = main
-
--- Enabled row
-local er = Instance.new("TextButton")
-er.Size = UDim2.new(1, -16, 0, 26)
-er.Position = UDim2.new(0, 8, 0, 40)
-er.BackgroundColor3 = Color3.fromRGB(35, 35, 50)
-er.BorderSizePixel = 0
-er.Text = "  Enabled:  ON"
-er.TextColor3 = Color3.fromRGB(80, 220, 140)
-er.TextSize = 13
-er.Font = Enum.Font.GothamBold
-er.TextXAlignment = Enum.TextXAlignment.Left
-er.Visible = true
-er.Parent = main
-er.MouseButton1Click:Connect(function()
-    Config.Enabled = not Config.Enabled
-    er.Text = "  Enabled:  " .. (if Config.Enabled then "ON" else "OFF")
-    er.TextColor3 = if Config.Enabled then Color3.fromRGB(80, 220, 140) else Color3.fromRGB(255, 80, 80)
-end)
-
--- Distance label
-local dl = Instance.new("TextLabel")
-dl.Size = UDim2.new(1, -16, 0, 20)
-dl.Position = UDim2.new(0, 8, 0, 74)
-dl.BackgroundTransparency = 1
-dl.Text = "Parry Distance: " .. Config.ParryDist
-dl.TextColor3 = Color3.fromRGB(220, 220, 240)
-dl.TextSize = 12
-dl.Font = Enum.Font.GothamMedium
-dl.TextXAlignment = Enum.TextXAlignment.Left
-dl.Visible = true
-dl.Parent = main
-
--- Distance slider track
-local st = Instance.new("Frame")
-st.Size = UDim2.new(1, -20, 0, 10)
-st.Position = UDim2.new(0, 10, 0, 96)
-st.BackgroundColor3 = Color3.fromRGB(45, 45, 60)
-st.BorderSizePixel = 0
-st.Visible = true
-st.Parent = main
-
--- Distance slider fill
-local pct = (Config.ParryDist - 5) / 45
-local sf = Instance.new("Frame")
-sf.Size = UDim2.new(pct, 0, 1, 0)
-sf.BackgroundColor3 = Color3.fromRGB(120, 80, 255)
-sf.BorderSizePixel = 0
-sf.Visible = true
-sf.Parent = st
-
--- Slider button overlay
-local sliding = false
-local sb = Instance.new("TextButton")
-sb.Size = UDim2.new(1, -20, 0, 18)
-sb.Position = UDim2.new(0, 10, 0, 90)
-sb.BackgroundTransparency = 1
-sb.Text = ""
-sb.Visible = true
-sb.Parent = main
-
-local function updSlider(ix)
-    local ap = st.AbsolutePosition.X
-    local as = st.AbsoluteSize.X
-    if as <= 0 then return end
-    local r = math.clamp((ix - ap) / as, 0, 1)
-    local v = math.floor(5 + r * 45 + 0.5)
-    sf.Size = UDim2.new((v - 5) / 45, 0, 1, 0)
-    dl.Text = "Parry Distance: " .. v
-    Config.ParryDist = v
-end
-
-sb.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        sliding = true
-        updSlider(input.Position.X)
-    end
-end)
-sb.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        sliding = false
-    end
-end)
-_G.__BladeBallAPSliderConn = UserInputService.InputChanged:Connect(function(input)
-    if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-        updSlider(input.Position.X)
-    end
-end)
-
--- Line 2
-local ln2 = Instance.new("Frame")
-ln2.Size = UDim2.new(1, -12, 0, 1)
-ln2.Position = UDim2.new(0, 6, 0, 114)
-ln2.BackgroundColor3 = Color3.fromRGB(60, 60, 80)
-ln2.BorderSizePixel = 0
-ln2.Visible = true
-ln2.Parent = main
-
--- Info rows as simple TextLabels
-local function infoRow(text, y)
-    local l = Instance.new("TextLabel")
-    l.Name = text
-    l.Size = UDim2.new(1, -16, 0, 18)
-    l.Position = UDim2.new(0, 8, 0, y)
-    l.BackgroundTransparency = 1
-    l.Text = text
-    l.TextColor3 = Color3.fromRGB(160, 160, 180)
-    l.TextSize = 11
-    l.Font = Enum.Font.Gotham
-    l.TextXAlignment = Enum.TextXAlignment.Left
-    l.Visible = true
-    l.Parent = main
-    return l
-end
-
-local remoteInfo = infoRow("Remote: ...", 120)
-local ballInfo = infoRow("Ball: ...", 140)
-infoRow("Toggle: " .. Config.ToggleKey.Name, 160)
-infoRow("Hide UI: " .. Config.UIKey.Name, 180)
-
--- Minus / Plus buttons for distance (backup if slider doesn't work)
-local minusBtn = Instance.new("TextButton")
-minusBtn.Size = UDim2.fromOffset(30, 22)
-minusBtn.Position = UDim2.new(0, 8, 0, 206)
-minusBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 55)
-minusBtn.BorderSizePixel = 0
-minusBtn.Text = "-"
-minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-minusBtn.TextSize = 16
-minusBtn.Font = Enum.Font.GothamBold
-minusBtn.Visible = true
-minusBtn.Parent = main
-minusBtn.MouseButton1Click:Connect(function()
-    Config.ParryDist = math.max(5, Config.ParryDist - 1)
-    dl.Text = "Parry Distance: " .. Config.ParryDist
-    sf.Size = UDim2.new((Config.ParryDist - 5) / 45, 0, 1, 0)
-end)
-
-local plusBtn = Instance.new("TextButton")
-plusBtn.Size = UDim2.fromOffset(30, 22)
-plusBtn.Position = UDim2.new(0, 44, 0, 206)
-plusBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 55)
-plusBtn.BorderSizePixel = 0
-plusBtn.Text = "+"
-plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-plusBtn.TextSize = 16
-plusBtn.Font = Enum.Font.GothamBold
-plusBtn.Visible = true
-plusBtn.Parent = main
-plusBtn.MouseButton1Click:Connect(function()
-    Config.ParryDist = math.min(50, Config.ParryDist + 1)
-    dl.Text = "Parry Distance: " .. Config.ParryDist
-    sf.Size = UDim2.new((Config.ParryDist - 5) / 45, 0, 1, 0)
-end)
-
-local distBtnLabel = Instance.new("TextLabel")
-distBtnLabel.Size = UDim2.new(0.5, 0, 0, 22)
-distBtnLabel.Position = UDim2.new(0, 80, 0, 206)
-distBtnLabel.BackgroundTransparency = 1
-distBtnLabel.Text = "adjust distance"
-distBtnLabel.TextColor3 = Color3.fromRGB(100, 100, 120)
-distBtnLabel.TextSize = 10
-distBtnLabel.Font = Enum.Font.Gotham
-distBtnLabel.TextXAlignment = Enum.TextXAlignment.Left
-distBtnLabel.Visible = true
-distBtnLabel.Parent = main
-
--- Credits
-local cr = Instance.new("TextLabel")
-cr.Size = UDim2.new(1, 0, 0, 16)
-cr.Position = UDim2.new(0, 0, 0, 238)
-cr.BackgroundTransparency = 1
-cr.Text = "jaydenanayat-droid"
-cr.TextColor3 = Color3.fromRGB(80, 80, 100)
-cr.TextSize = 9
-cr.Font = Enum.Font.Gotham
-cr.Visible = true
-cr.Parent = main
-
--- ============================================================
--- LIVE STATUS
--- ============================================================
-task.spawn(function()
-    while gui and gui.Parent do
-        local r = getParryRemote()
-        if r then
-            remoteInfo.Text = "Remote: " .. r.Name
-            remoteInfo.TextColor3 = Color3.fromRGB(80, 220, 140)
-        else
-            remoteInfo.Text = "Remote: Not Found"
-            remoteInfo.TextColor3 = Color3.fromRGB(255, 80, 80)
-        end
-
-        local b = findBall()
-        if b then
-            ballInfo.Text = "Ball: " .. b.Name
-            ballInfo.TextColor3 = Color3.fromRGB(80, 220, 140)
-        else
-            ballInfo.Text = "Ball: Not Found"
-            ballInfo.TextColor3 = Color3.fromRGB(160, 160, 180)
-        end
-
-        task.wait(1)
-    end
-end)
-
--- ============================================================
--- INPUT
--- ============================================================
-_G.__BladeBallAPInputConn = UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.KeyCode == Config.ToggleKey then
-        Config.Enabled = not Config.Enabled
-        er.Text = "  Enabled:  " .. (if Config.Enabled then "ON" else "OFF")
-        er.TextColor3 = if Config.Enabled then Color3.fromRGB(80, 220, 140) else Color3.fromRGB(255, 80, 80)
-    elseif input.KeyCode == Config.UIKey then
-        gui.Enabled = not gui.Enabled
-    end
-end)
-
--- ============================================================
--- START — store connections in _G so re-execute can clean them up
--- ============================================================
-_G.__BladeBallAPConn = RunService.Heartbeat:Connect(onHeartbeat)
-local r = getParryRemote()
-if r then
-    print("[AutoParry] found parry remote:", r:GetFullName(), "🌸")
-else
-    print("[AutoParry] parry remote not found yet — will retry each frame")
-end
-print("[AutoParry] loaded~ press", Config.ToggleKey.Name, "to toggle uwu")-- Blade Ball Auto Parry
--- loadstring(game:HttpGet("https://raw.githubusercontent.com/jaydenanayat-droid/blade-ball/main/aimbot.luau"))()
-
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local UserInputService = game:GetService("UserInputService")
-
-local LocalPlayer = Players.LocalPlayer
-
--- cleanup previous instance completely
-if _G.__BladeBallAPConn then
-    pcall(function() _G.__BladeBallAPConn:Disconnect() end)
-end
-if _G.__BladeBallAPInputConn then
-    pcall(function() _G.__BladeBallAPInputConn:Disconnect() end)
-end
-if _G.__BladeBallAPSliderConn then
-    pcall(function() _G.__BladeBallAPSliderConn:Disconnect() end)
-end
-_G.__BladeBallAPLoaded = true
-
--- ============================================================
--- CONFIG
--- ============================================================
-local Config = {
-    Enabled    = true,
-    ParryDist  = 14,
-    ToggleKey  = Enum.KeyCode.X,
-    UIKey      = Enum.KeyCode.RightShift,
-}
-
--- ============================================================
--- STATE
--- ============================================================
-local parrying = false
-local lastBallPos = nil
-local lastBallTime = 0
-local lastParryTime = nil
-
--- ============================================================
--- UTILS
--- ============================================================
-local function getHRP()
-    local char = LocalPlayer.Character
-    if not char then return nil end
-    local hrp = char:FindFirstChild("HumanoidRootPart")
-    local hum = char:FindFirstChildOfClass("Humanoid")
-    if not hrp or not hum or hum.Health <= 0 then return nil end
-    return hrp
-end
-
--- Ball finder — confirmed: Workspace.Balls.<number> (Size 3,3,3)
--- The number changes each round. It's a direct child of "Balls".
--- Previous bug: fallback grabbed character "Torso" parts — removed fallback.
-local cachedBall = nil
-local function findBall()
-    -- check cache
-    if cachedBall and cachedBall.Parent and cachedBall:IsDescendantOf(workspace) then
-        return cachedBall
-    end
-    cachedBall = nil
-
-    local ballsFolder = workspace:FindFirstChild("Balls")
-    if not ballsFolder then return nil end
-
-    -- scan children of Balls — the ball is a direct child with a numeric name
-    for _, c in ballsFolder:GetChildren() do
-        -- direct BasePart child (the ball itself)
-        if c:IsA("BasePart") then
-            cachedBall = c
-            return c
-        end
-        -- could be a Model — grab its PrimaryPart or first BasePart descendant
-        if c:IsA("Model") or c:IsA("Folder") then
-            if c:IsA("Model") and c.PrimaryPart then
-                cachedBall = c.PrimaryPart
-                return c.PrimaryPart
-            end
-            for _, sub in c:GetDescendants() do
-                if sub:IsA("BasePart") then
-                    cachedBall = sub
-                    return sub
+    -- scan PlayerGui for accept buttons
+    local accepted = false
+    for _, gui in plrGui:GetDescendants() do
+        if gui:IsA("TextButton") or gui:IsA("ImageButton") then
+            local txt = ""
+            if gui:IsA("TextButton") then txt = gui.Text:lower() end
+            -- look for accept/start/ok buttons
+            if string.find(txt, "accept") or string.find(txt, "start")
+               or string.find(txt, "ok") or string.find(txt, "begin") then
+                -- check if it's visible and on screen
+                if gui.Visible and gui.AbsoluteSize.X > 5 then
+                    -- simulate click on this button
+                    local pos = gui.AbsolutePosition + gui.AbsoluteSize / 2
+                    VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+                    task.delay(0.05, function()
+                        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+                    end)
+                    accepted = true
+                    task.wait(0.3)
+                    break
                 end
             end
         end
     end
 
-    return nil
+    return accepted
 end
 
--- Remote — confirmed path from in-game: ReplicatedStorage.Remotes.ParryAttempt
-local cachedRemote = nil
-local function getParryRemote()
-    if cachedRemote and cachedRemote.Parent then return cachedRemote end
-    -- hardcoded confirmed path first
-    local ok, r = pcall(function()
-        return ReplicatedStorage:WaitForChild("Remotes", 5):WaitForChild("ParryAttempt", 5)
-    end)
-    if ok and r and r:IsA("RemoteEvent") then
-        cachedRemote = r
-        return r
-    end
-    -- fallback scan just in case
-    for _, d in ReplicatedStorage:GetDescendants() do
-        if d:IsA("RemoteEvent") then
-            local l = string.lower(d.Name)
-            if string.find(l, "parry") or string.find(l, "deflect") then
-                cachedRemote = d return d
+---------------------------------------------------------------------
+-- check if quest is complete (scan GUI for completion indicators)
+---------------------------------------------------------------------
+local function isQuestComplete()
+    for _, gui in plrGui:GetDescendants() do
+        if gui:IsA("TextLabel") or gui:IsA("TextButton") then
+            local txt = gui.Text:lower()
+            if string.find(txt, "completed") or string.find(txt, "finished")
+               or string.find(txt, "claim") or string.find(txt, "collect reward") then
+                if gui.Visible and gui.AbsoluteSize.X > 5 then
+                    -- if it's a button, click it
+                    if gui:IsA("TextButton") then
+                        local pos = gui.AbsolutePosition + gui.AbsoluteSize / 2
+                        VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 1)
+                        task.delay(0.05, function()
+                            VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 1)
+                        end)
+                    end
+                    return true
+                end
             end
         end
     end
-    return nil
-end
-
--- ============================================================
--- IMPROVED APPROACH CHECK
--- uses both velocity AND position delta to catch CFrame-moved balls
--- ============================================================
-local function isBallComingAtMe(ball, hrp)
-    local ballPos = ball.Position
-    local myPos = hrp.Position
-    local toMe = myPos - ballPos
-    local dist = toMe.Magnitude
-
-    if dist > Config.ParryDist * 3 then
-        return false
-    end
-
-    local direction = toMe.Unit
-
-    -- method 1: check AssemblyLinearVelocity
-    local vel = ball.AssemblyLinearVelocity
-    if vel.Magnitude > 5 then
-        local dot = direction:Dot(vel.Unit)
-        if dot > 0.5 then
-            return true
-        end
-    end
-
-    -- method 2: position delta (catches CFrame-lerped balls)
-    local now = tick()
-    if lastBallPos and (now - lastBallTime) > 0 and (now - lastBallTime) < 0.5 then
-        local moveDelta = ballPos - lastBallPos
-        local dt = now - lastBallTime
-        if moveDelta.Magnitude / dt > 5 then
-            local moveDir = moveDelta.Unit
-            local dot = direction:Dot(-moveDir)
-            -- negative because moveDelta points where ball came FROM relative to where it IS
-            -- actually we want: is ball moving toward me
-            local dot2 = direction:Dot(moveDelta.Unit)
-            if dot2 > 0.5 then
-                return true
-            end
-        end
-    end
-
-    lastBallPos = ballPos
-    lastBallTime = now
     return false
 end
 
--- ============================================================
--- CORE LOOP
--- ============================================================
-local ballFoundPrinted = false
-local ballLostPrinted = false
-local parryCount = 0
-
-local function onHeartbeat()
-    if not Config.Enabled then return end
-    local hrp = getHRP()
-    if not hrp then return end
-    local ball = findBall()
-    if not ball then
-        lastBallPos = nil
-        parrying = false
-        lastParryTime = nil
-        if not ballLostPrinted then
-            print("[AutoParry] ball not found — waiting for next round...")
-            ballLostPrinted = true
-            ballFoundPrinted = false
+---------------------------------------------------------------------
+-- get current quest target name from GUI
+---------------------------------------------------------------------
+local function getQuestTargetName()
+    -- scan for quest objective text that mentions a mob name
+    -- typically shows like "Defeat 15 Pirates" or "Kill 10 Bandits"
+    for _, gui in plrGui:GetDescendants() do
+        if gui:IsA("TextLabel") and gui.Visible then
+            local txt = gui.Text
+            -- look for patterns like "Defeat X <name>" or "Kill X <name>"
+            local target = string.match(txt, "[Dd]efeat%s+%d+%s+(.+)")
+                        or string.match(txt, "[Kk]ill%s+%d+%s+(.+)")
+                        or string.match(txt, "[Ee]liminate%s+%d+%s+(.+)")
+            if target then
+                -- clean up: remove trailing punctuation, brackets etc
+                target = target:gsub("[%.!%?%]%)]+$", ""):gsub("%s+$", "")
+                if #target > 1 and #target < 50 then
+                    return target
+                end
+            end
         end
+    end
+    return nil
+end
+
+---------------------------------------------------------------------
+-- UI — Potassium safe (PlayerGui, no UICorner/UIListLayout/UIStroke)
+---------------------------------------------------------------------
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "BFAutoFarm"
+screenGui.ResetOnSpawn = false
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = plrGui
+_G.__BFGui = screenGui
+
+-- main frame
+local mainFrame = Instance.new("Frame")
+mainFrame.Name = "Main"
+mainFrame.Size = UDim2.new(0, 220, 0, 310)
+mainFrame.Position = UDim2.new(0, 20, 0.5, -155)
+mainFrame.BackgroundColor3 = Color3.fromRGB(20, 20, 30)
+mainFrame.BackgroundTransparency = 0.1
+mainFrame.BorderSizePixel = 2
+mainFrame.BorderColor3 = Color3.fromRGB(100, 60, 180)
+mainFrame.Active = true
+mainFrame.Draggable = true
+mainFrame.Visible = true
+mainFrame.Parent = screenGui
+
+-- title bar
+local titleBar = Instance.new("Frame")
+titleBar.Size = UDim2.new(1, 0, 0, 30)
+titleBar.Position = UDim2.new(0, 0, 0, 0)
+titleBar.BackgroundColor3 = Color3.fromRGB(100, 60, 180)
+titleBar.BorderSizePixel = 0
+titleBar.Visible = true
+titleBar.Parent = mainFrame
+
+local titleText = Instance.new("TextLabel")
+titleText.Size = UDim2.new(1, 0, 1, 0)
+titleText.BackgroundTransparency = 1
+titleText.Text = "Blox Fruits Auto Farm"
+titleText.TextColor3 = Color3.fromRGB(255, 255, 255)
+titleText.TextSize = 14
+titleText.Font = Enum.Font.GothamBold
+titleText.Visible = true
+titleText.Parent = titleBar
+
+-- helper: create a toggle button
+local function makeToggle(name, yPos, default)
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.new(1, -20, 0, 30)
+    bg.Position = UDim2.new(0, 10, 0, yPos)
+    bg.BackgroundColor3 = Color3.fromRGB(30, 30, 45)
+    bg.BorderSizePixel = 1
+    bg.BorderColor3 = Color3.fromRGB(60, 60, 80)
+    bg.Visible = true
+    bg.Parent = mainFrame
+
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(0.6, 0, 1, 0)
+    label.Position = UDim2.new(0, 8, 0, 0)
+    label.BackgroundTransparency = 1
+    label.Text = name
+    label.TextColor3 = Color3.fromRGB(200, 200, 220)
+    label.TextSize = 13
+    label.Font = Enum.Font.Gotham
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Visible = true
+    label.Parent = bg
+
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(0, 55, 0, 22)
+    btn.Position = UDim2.new(1, -63, 0.5, -11)
+    btn.BackgroundColor3 = default and Color3.fromRGB(80, 200, 80) or Color3.fromRGB(180, 50, 50)
+    btn.BorderSizePixel = 1
+    btn.BorderColor3 = Color3.fromRGB(60, 60, 80)
+    btn.Text = default and "ON" or "OFF"
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.TextSize = 13
+    btn.Font = Enum.Font.GothamBold
+    btn.Visible = true
+    btn.Parent = bg
+
+    return btn
+end
+
+-- helper: create an info label
+local function makeInfoLabel(text, yPos)
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, -20, 0, 20)
+    label.Position = UDim2.new(0, 10, 0, yPos)
+    label.BackgroundTransparency = 1
+    label.Text = text
+    label.TextColor3 = Color3.fromRGB(160, 160, 190)
+    label.TextSize = 12
+    label.Font = Enum.Font.Gotham
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.Visible = true
+    label.Parent = mainFrame
+    return label
+end
+
+-- toggles
+local farmBtn  = makeToggle("Auto Farm", 40, false)
+local questBtn = makeToggle("Auto Quest", 80, false)
+
+-- info labels
+local statusLabel   = makeInfoLabel("Status: Idle", 120)
+local targetLabel   = makeInfoLabel("Target: None", 142)
+local questLabel    = makeInfoLabel("Quest: None", 164)
+local levelLabel    = makeInfoLabel("Level: ...", 186)
+local killsLabel    = makeInfoLabel("Kills: 0", 208)
+local questsDoneLabel = makeInfoLabel("Quests: 0", 230)
+
+-- separator
+local sep = Instance.new("Frame")
+sep.Size = UDim2.new(1, -20, 0, 1)
+sep.Position = UDim2.new(0, 10, 0, 255)
+sep.BackgroundColor3 = Color3.fromRGB(80, 60, 140)
+sep.BorderSizePixel = 0
+sep.Visible = true
+sep.Parent = mainFrame
+
+-- hotkey hint
+local hotkeyLabel = makeInfoLabel("F1 = Farm | F2 = Quest", 262)
+hotkeyLabel.TextColor3 = Color3.fromRGB(120, 100, 160)
+hotkeyLabel.TextSize = 11
+
+-- minimize button
+local minBtn = Instance.new("TextButton")
+minBtn.Size = UDim2.new(0, 24, 0, 24)
+minBtn.Position = UDim2.new(1, -27, 0, 3)
+minBtn.BackgroundTransparency = 1
+minBtn.Text = "—"
+minBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+minBtn.TextSize = 16
+minBtn.Font = Enum.Font.GothamBold
+minBtn.Visible = true
+minBtn.Parent = titleBar
+
+local minimized = false
+local contentSize = mainFrame.Size
+
+minBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    if minimized then
+        mainFrame.Size = UDim2.new(0, 220, 0, 30)
+        minBtn.Text = "+"
+    else
+        mainFrame.Size = contentSize
+        minBtn.Text = "—"
+    end
+end)
+
+---------------------------------------------------------------------
+-- toggle logic
+---------------------------------------------------------------------
+farmBtn.MouseButton1Click:Connect(function()
+    Config.AutoFarm = not Config.AutoFarm
+    farmBtn.Text = Config.AutoFarm and "ON" or "OFF"
+    farmBtn.BackgroundColor3 = Config.AutoFarm
+        and Color3.fromRGB(80, 200, 80)
+        or  Color3.fromRGB(180, 50, 50)
+end)
+
+questBtn.MouseButton1Click:Connect(function()
+    Config.AutoQuest = not Config.AutoQuest
+    questBtn.Text = Config.AutoQuest and "ON" or "OFF"
+    questBtn.BackgroundColor3 = Config.AutoQuest
+        and Color3.fromRGB(80, 200, 80)
+        or  Color3.fromRGB(180, 50, 50)
+end)
+
+---------------------------------------------------------------------
+-- hotkeys
+---------------------------------------------------------------------
+local inputConn = UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.F1 then
+        farmBtn.MouseButton1Click:Fire()
+    elseif input.KeyCode == Enum.KeyCode.F2 then
+        questBtn.MouseButton1Click:Fire()
+    end
+end)
+table.insert(_G.__BFConn, inputConn)
+
+---------------------------------------------------------------------
+-- update UI
+---------------------------------------------------------------------
+local function updateUI()
+    local lvl = getPlayerLevel()
+    statusLabel.Text  = "Status: " .. stats.status
+    targetLabel.Text  = "Target: " .. stats.target
+    questLabel.Text   = "Quest: " .. stats.questNPC
+    levelLabel.Text   = "Level: " .. (lvl > 0 and tostring(lvl) or "?")
+    killsLabel.Text   = "Kills: " .. stats.mobsKilled
+    questsDoneLabel.Text = "Quests: " .. stats.questsDone
+end
+
+---------------------------------------------------------------------
+-- main loop
+---------------------------------------------------------------------
+local questMobFilter = nil  -- set when we read quest objective
+
+local mainConn = RunService.Heartbeat:Connect(function()
+    local char, hrp, hum = refreshChar()
+    if not char or not hrp or not hum then
+        stats.status = "Dead / Loading"
+        updateUI()
         return
     end
-    if not ballFoundPrinted then
-        print("[AutoParry] found ball:", ball:GetFullName())
-        ballFoundPrinted = true
-        ballLostPrinted = false
-    end
-    local dist = (ball.Position - hrp.Position).Magnitude
-    if dist <= Config.ParryDist and isBallComingAtMe(ball, hrp) and not parrying then
-        parrying = true
-        parryCount += 1
 
-        -- simulate F keypress (the game's actual block key)
-        local ok = pcall(function()
-            local VIM = game:GetService("VirtualInputManager")
-            VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game)
-            task.delay(0.05, function()
-                pcall(function()
-                    VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game)
-                end)
-            end)
-        end)
+    ---------------------------------------------------------------
+    -- AUTO QUEST: find and accept quests
+    ---------------------------------------------------------------
+    if Config.AutoQuest then
+        local now = tick()
 
-        -- backup: fire remote too
-        pcall(function()
-            local remote = getParryRemote()
-            if remote then remote:FireServer() end
-        end)
-
-        print("[AutoParry] PARRIED! dist=" .. math.floor(dist) .. " count=" .. parryCount .. (if ok then "" else " (VIM failed!)"))
-
-        -- short cooldown, then force-unlock parry state
-        task.delay(0.3, function() parrying = false end)
-    end
-
-    -- safety: if parrying is stuck for over 1 second, force reset
-    if parrying and lastParryTime and (tick() - lastParryTime) > 1 then
-        parrying = false
-    end
-    if parrying and not lastParryTime then
-        lastParryTime = tick()
-    end
-    if not parrying then
-        lastParryTime = nil
-    end
-end
-
--- ============================================================
--- CLEANUP OLD GUI
--- ============================================================
-pcall(function()
-    for _, g in game:GetService("CoreGui"):GetChildren() do
-        if g.Name == "BladeBallAP" then g:Destroy() end
-    end
-end)
-pcall(function()
-    if gethui then
-        for _, g in gethui():GetChildren() do
-            if g.Name == "BladeBallAP" then g:Destroy() end
-        end
-    end
-end)
-pcall(function()
-    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if pg then
-        for _, g in pg:GetChildren() do
-            if g.Name == "BladeBallAP" then g:Destroy() end
-        end
-    end
-end)
-
--- ============================================================
--- GUI — absolute simplest possible, PlayerGui only
--- ============================================================
-local playerGui = LocalPlayer:WaitForChild("PlayerGui", 5)
-if not playerGui then
-    warn("[AutoParry] no PlayerGui found")
-    RunService.Heartbeat:Connect(onHeartbeat)
-    return
-end
-
-local gui = Instance.new("ScreenGui")
-gui.Name = "BladeBallAP"
-gui.ResetOnSpawn = false
-gui.DisplayOrder = 100
-gui.IgnoreGuiInset = false
-gui.Parent = playerGui
-
--- Main window
-local main = Instance.new("Frame")
-main.Name = "W"
-main.Size = UDim2.fromOffset(240, 260)
-main.Position = UDim2.new(0.5, -120, 0.3, 0)
-main.BackgroundColor3 = Color3.fromRGB(25, 25, 35)
-main.BorderColor3 = Color3.fromRGB(80, 50, 180)
-main.BorderSizePixel = 2
-main.Active = true
-main.Draggable = true
-main.Visible = true
-main.Parent = gui
-
--- Title
-local t = Instance.new("TextLabel")
-t.Size = UDim2.new(1, -36, 0, 30)
-t.Position = UDim2.fromOffset(8, 2)
-t.BackgroundTransparency = 1
-t.Text = "Blade Ball Auto Parry"
-t.TextColor3 = Color3.fromRGB(200, 160, 255)
-t.TextSize = 14
-t.Font = Enum.Font.GothamBold
-t.TextXAlignment = Enum.TextXAlignment.Left
-t.Visible = true
-t.Parent = main
-
--- Close
-local cb = Instance.new("TextButton")
-cb.Size = UDim2.fromOffset(24, 20)
-cb.Position = UDim2.new(1, -28, 0, 5)
-cb.BackgroundColor3 = Color3.fromRGB(180, 40, 40)
-cb.BorderSizePixel = 0
-cb.Text = "X"
-cb.TextColor3 = Color3.fromRGB(255, 255, 255)
-cb.TextSize = 11
-cb.Font = Enum.Font.GothamBold
-cb.Visible = true
-cb.Parent = main
-cb.MouseButton1Click:Connect(function() gui:Destroy() end)
-
--- Line
-local ln = Instance.new("Frame")
-ln.Size = UDim2.new(1, -12, 0, 1)
-ln.Position = UDim2.new(0, 6, 0, 32)
-ln.BackgroundColor3 = Color3.fromRGB(80, 50, 180)
-ln.BorderSizePixel = 0
-ln.Visible = true
-ln.Parent = main
-
--- Enabled row
-local er = Instance.new("TextButton")
-er.Size = UDim2.new(1, -16, 0, 26)
-er.Position = UDim2.new(0, 8, 0, 40)
-er.BackgroundColor3 = Color3.fromRGB(35, 35, 50)
-er.BorderSizePixel = 0
-er.Text = "  Enabled:  ON"
-er.TextColor3 = Color3.fromRGB(80, 220, 140)
-er.TextSize = 13
-er.Font = Enum.Font.GothamBold
-er.TextXAlignment = Enum.TextXAlignment.Left
-er.Visible = true
-er.Parent = main
-er.MouseButton1Click:Connect(function()
-    Config.Enabled = not Config.Enabled
-    er.Text = "  Enabled:  " .. (if Config.Enabled then "ON" else "OFF")
-    er.TextColor3 = if Config.Enabled then Color3.fromRGB(80, 220, 140) else Color3.fromRGB(255, 80, 80)
-end)
-
--- Distance label
-local dl = Instance.new("TextLabel")
-dl.Size = UDim2.new(1, -16, 0, 20)
-dl.Position = UDim2.new(0, 8, 0, 74)
-dl.BackgroundTransparency = 1
-dl.Text = "Parry Distance: " .. Config.ParryDist
-dl.TextColor3 = Color3.fromRGB(220, 220, 240)
-dl.TextSize = 12
-dl.Font = Enum.Font.GothamMedium
-dl.TextXAlignment = Enum.TextXAlignment.Left
-dl.Visible = true
-dl.Parent = main
-
--- Distance slider track
-local st = Instance.new("Frame")
-st.Size = UDim2.new(1, -20, 0, 10)
-st.Position = UDim2.new(0, 10, 0, 96)
-st.BackgroundColor3 = Color3.fromRGB(45, 45, 60)
-st.BorderSizePixel = 0
-st.Visible = true
-st.Parent = main
-
--- Distance slider fill
-local pct = (Config.ParryDist - 5) / 45
-local sf = Instance.new("Frame")
-sf.Size = UDim2.new(pct, 0, 1, 0)
-sf.BackgroundColor3 = Color3.fromRGB(120, 80, 255)
-sf.BorderSizePixel = 0
-sf.Visible = true
-sf.Parent = st
-
--- Slider button overlay
-local sliding = false
-local sb = Instance.new("TextButton")
-sb.Size = UDim2.new(1, -20, 0, 18)
-sb.Position = UDim2.new(0, 10, 0, 90)
-sb.BackgroundTransparency = 1
-sb.Text = ""
-sb.Visible = true
-sb.Parent = main
-
-local function updSlider(ix)
-    local ap = st.AbsolutePosition.X
-    local as = st.AbsoluteSize.X
-    if as <= 0 then return end
-    local r = math.clamp((ix - ap) / as, 0, 1)
-    local v = math.floor(5 + r * 45 + 0.5)
-    sf.Size = UDim2.new((v - 5) / 45, 0, 1, 0)
-    dl.Text = "Parry Distance: " .. v
-    Config.ParryDist = v
-end
-
-sb.InputBegan:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        sliding = true
-        updSlider(input.Position.X)
-    end
-end)
-sb.InputEnded:Connect(function(input)
-    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        sliding = false
-    end
-end)
-_G.__BladeBallAPSliderConn = UserInputService.InputChanged:Connect(function(input)
-    if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-        updSlider(input.Position.X)
-    end
-end)
-
--- Line 2
-local ln2 = Instance.new("Frame")
-ln2.Size = UDim2.new(1, -12, 0, 1)
-ln2.Position = UDim2.new(0, 6, 0, 114)
-ln2.BackgroundColor3 = Color3.fromRGB(60, 60, 80)
-ln2.BorderSizePixel = 0
-ln2.Visible = true
-ln2.Parent = main
-
--- Info rows as simple TextLabels
-local function infoRow(text, y)
-    local l = Instance.new("TextLabel")
-    l.Name = text
-    l.Size = UDim2.new(1, -16, 0, 18)
-    l.Position = UDim2.new(0, 8, 0, y)
-    l.BackgroundTransparency = 1
-    l.Text = text
-    l.TextColor3 = Color3.fromRGB(160, 160, 180)
-    l.TextSize = 11
-    l.Font = Enum.Font.Gotham
-    l.TextXAlignment = Enum.TextXAlignment.Left
-    l.Visible = true
-    l.Parent = main
-    return l
-end
-
-local remoteInfo = infoRow("Remote: ...", 120)
-local ballInfo = infoRow("Ball: ...", 140)
-infoRow("Toggle: " .. Config.ToggleKey.Name, 160)
-infoRow("Hide UI: " .. Config.UIKey.Name, 180)
-
--- Minus / Plus buttons for distance (backup if slider doesn't work)
-local minusBtn = Instance.new("TextButton")
-minusBtn.Size = UDim2.fromOffset(30, 22)
-minusBtn.Position = UDim2.new(0, 8, 0, 206)
-minusBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 55)
-minusBtn.BorderSizePixel = 0
-minusBtn.Text = "-"
-minusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-minusBtn.TextSize = 16
-minusBtn.Font = Enum.Font.GothamBold
-minusBtn.Visible = true
-minusBtn.Parent = main
-minusBtn.MouseButton1Click:Connect(function()
-    Config.ParryDist = math.max(5, Config.ParryDist - 1)
-    dl.Text = "Parry Distance: " .. Config.ParryDist
-    sf.Size = UDim2.new((Config.ParryDist - 5) / 45, 0, 1, 0)
-end)
-
-local plusBtn = Instance.new("TextButton")
-plusBtn.Size = UDim2.fromOffset(30, 22)
-plusBtn.Position = UDim2.new(0, 44, 0, 206)
-plusBtn.BackgroundColor3 = Color3.fromRGB(40, 40, 55)
-plusBtn.BorderSizePixel = 0
-plusBtn.Text = "+"
-plusBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-plusBtn.TextSize = 16
-plusBtn.Font = Enum.Font.GothamBold
-plusBtn.Visible = true
-plusBtn.Parent = main
-plusBtn.MouseButton1Click:Connect(function()
-    Config.ParryDist = math.min(50, Config.ParryDist + 1)
-    dl.Text = "Parry Distance: " .. Config.ParryDist
-    sf.Size = UDim2.new((Config.ParryDist - 5) / 45, 0, 1, 0)
-end)
-
-local distBtnLabel = Instance.new("TextLabel")
-distBtnLabel.Size = UDim2.new(0.5, 0, 0, 22)
-distBtnLabel.Position = UDim2.new(0, 80, 0, 206)
-distBtnLabel.BackgroundTransparency = 1
-distBtnLabel.Text = "adjust distance"
-distBtnLabel.TextColor3 = Color3.fromRGB(100, 100, 120)
-distBtnLabel.TextSize = 10
-distBtnLabel.Font = Enum.Font.Gotham
-distBtnLabel.TextXAlignment = Enum.TextXAlignment.Left
-distBtnLabel.Visible = true
-distBtnLabel.Parent = main
-
--- Credits
-local cr = Instance.new("TextLabel")
-cr.Size = UDim2.new(1, 0, 0, 16)
-cr.Position = UDim2.new(0, 0, 0, 238)
-cr.BackgroundTransparency = 1
-cr.Text = "jaydenanayat-droid"
-cr.TextColor3 = Color3.fromRGB(80, 80, 100)
-cr.TextSize = 9
-cr.Font = Enum.Font.Gotham
-cr.Visible = true
-cr.Parent = main
-
--- ============================================================
--- LIVE STATUS
--- ============================================================
-task.spawn(function()
-    while gui and gui.Parent do
-        local r = getParryRemote()
-        if r then
-            remoteInfo.Text = "Remote: " .. r.Name
-            remoteInfo.TextColor3 = Color3.fromRGB(80, 220, 140)
-        else
-            remoteInfo.Text = "Remote: Not Found"
-            remoteInfo.TextColor3 = Color3.fromRGB(255, 80, 80)
+        -- check if current quest is complete
+        if questActive then
+            if isQuestComplete() then
+                questActive = false
+                questMobFilter = nil
+                stats.questsDone = stats.questsDone + 1
+                stats.questNPC = "Done! Finding next..."
+                lastQuestScan = 0 -- scan immediately for next quest
+            else
+                -- try to read quest target from GUI
+                local target = getQuestTargetName()
+                if target and target ~= questMobFilter then
+                    questMobFilter = target
+                    stats.questNPC = "Kill: " .. target
+                end
+            end
         end
 
-        local b = findBall()
-        if b then
-            ballInfo.Text = "Ball: " .. b.Name
-            ballInfo.TextColor3 = Color3.fromRGB(80, 220, 140)
-        else
-            ballInfo.Text = "Ball: Not Found"
-            ballInfo.TextColor3 = Color3.fromRGB(160, 160, 180)
+        -- find and accept new quest
+        if not questActive and (now - lastQuestScan) > Config.QuestScanInterval then
+            lastQuestScan = now
+            stats.status = "Finding Quest NPC..."
+            updateUI()
+
+            local npcs = findQuestNPCs()
+            if #npcs > 0 then
+                -- pick nearest quest NPC
+                local npc = npcs[1]
+                stats.questNPC = npc.name
+                stats.status = "Going to " .. npc.name
+                updateUI()
+
+                local accepted = interactWithNPC(npc)
+                if accepted then
+                    questActive = true
+                    stats.questNPC = "Accepted! Reading objective..."
+                    -- try to read what mobs to kill
+                    task.wait(0.5)
+                    local target = getQuestTargetName()
+                    if target then
+                        questMobFilter = target
+                        stats.questNPC = "Kill: " .. target
+                    end
+                else
+                    stats.questNPC = npc.name .. " (no dialog)"
+                end
+            else
+                stats.questNPC = "No NPC found nearby"
+            end
+        end
+    else
+        questActive = false
+        questMobFilter = nil
+        stats.questNPC = "Off"
+    end
+
+    ---------------------------------------------------------------
+    -- AUTO FARM: find mob, teleport, attack
+    ---------------------------------------------------------------
+    if Config.AutoFarm then
+        -- validate current target still alive
+        if currentTarget then
+            local targetHum = currentTarget:FindFirstChildOfClass("Humanoid")
+            if not targetHum or targetHum.Health <= 0 or not currentTarget.Parent then
+                -- target died
+                stats.mobsKilled = stats.mobsKilled + 1
+                currentTarget = nil
+                stats.target = "Finding..."
+            end
         end
 
-        task.wait(1)
+        -- find new target
+        if not currentTarget then
+            local mob, dist = findNearestMob(questMobFilter)
+            if mob then
+                currentTarget = mob
+                stats.target = mob.Name
+                stats.status = "Farming"
+            else
+                stats.target = questMobFilter and ("No " .. questMobFilter .. " found") or "No mobs nearby"
+                stats.status = "Searching..."
+            end
+        end
+
+        -- teleport to target and attack
+        if currentTarget then
+            local root = getRoot(currentTarget)
+            if root then
+                local d = distTo(root)
+                -- teleport if too far
+                if d > 15 then
+                    teleportTo(currentTarget)
+                end
+                -- attack
+                doAttack()
+                stats.status = "Attacking " .. currentTarget.Name
+            end
+        end
+    else
+        currentTarget = nil
+        stats.target = "Off"
+        if not Config.AutoQuest then
+            stats.status = "Idle"
+        end
     end
+
+    updateUI()
 end)
 
--- ============================================================
--- INPUT
--- ============================================================
-_G.__BladeBallAPInputConn = UserInputService.InputBegan:Connect(function(input, gp)
-    if gp then return end
-    if input.KeyCode == Config.ToggleKey then
-        Config.Enabled = not Config.Enabled
-        er.Text = "  Enabled:  " .. (if Config.Enabled then "ON" else "OFF")
-        er.TextColor3 = if Config.Enabled then Color3.fromRGB(80, 220, 140) else Color3.fromRGB(255, 80, 80)
-    elseif input.KeyCode == Config.UIKey then
-        gui.Enabled = not gui.Enabled
-    end
-end)
+table.insert(_G.__BFConn, mainConn)
 
--- ============================================================
--- START — store connections in _G so re-execute can clean them up
--- ============================================================
-_G.__BladeBallAPConn = RunService.Heartbeat:Connect(onHeartbeat)
-local r = getParryRemote()
-if r then
-    print("[AutoParry] found parry remote:", r:GetFullName(), "🌸")
-else
-    print("[AutoParry] parry remote not found yet — will retry each frame")
-end
-print("[AutoParry] loaded~ press", Config.ToggleKey.Name, "to toggle uwu")
+---------------------------------------------------------------------
+-- character respawn handler
+---------------------------------------------------------------------
+local respawnConn = LP.CharacterAdded:Connect(function(newChar)
+    -- wait for character to load
+    newChar:WaitForChild("HumanoidRootPart", 10)
+    task.wait(1)
+    currentTarget = nil
+    questMobFilter = nil
+    stats.target = "Respawned"
+end)
+table.insert(_G.__BFConn, respawnConn)
+
+---------------------------------------------------------------------
+print("[BF AutoFarm] loaded~ press F1 for farm, F2 for quest uwu 🌸")
