@@ -188,15 +188,24 @@ local function onHeartbeat()
     local dist = (ball.Position - hrp.Position).Magnitude
     if dist <= Config.ParryDist and isBallComingAtMe(ball, hrp) and not parrying then
         parrying = true
+        parryCount += 1
+
+        -- METHOD 1: simulate F keypress (the game's actual block key)
+        local VIM = game:GetService("VirtualInputManager")
+        pcall(function()
+            VIM:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+            task.delay(0.05, function()
+                VIM:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+            end)
+        end)
+
+        -- METHOD 2: also fire the remote as backup
         local remote = getParryRemote()
         if remote then
-            parryCount += 1
-            -- try multiple arg patterns — the server might expect the ball or no args
-            remote:FireServer()
-            print("[AutoParry] PARRIED! dist=" .. math.floor(dist) .. " count=" .. parryCount)
-        else
-            print("[AutoParry] ball in range but remote not found!")
+            pcall(function() remote:FireServer() end)
         end
+
+        print("[AutoParry] PARRIED! dist=" .. math.floor(dist) .. " count=" .. parryCount)
         task.delay(0.5, function() parrying = false end)
     end
 end
